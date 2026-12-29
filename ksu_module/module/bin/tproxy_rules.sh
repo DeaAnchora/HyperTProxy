@@ -9,13 +9,17 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 IPT="$IPTABLES_BIN -w 5"
 IP6T="$IP6TABLES_BIN -w 5"
+QUIC_REJECT_PACKAGES="com.tencent.mobileqq com.tencent.tim com.tencent.mm"
 
 clear_rules() {
     # Detach IPv4 jumps first for instant direct traffic restoration
+    while $IPT -t filter -D OUTPUT -j MIHOMO_QUIC 2>/dev/null; do :; done
     while $IPT -t mangle -D PREROUTING -j MIHOMO_EXTERNAL 2>/dev/null; do :; done
     while $IPT -t mangle -D OUTPUT -j MIHOMO_LOCAL 2>/dev/null; do :; done
     while $IPT -t nat -D OUTPUT -j MIHOMO_DNS 2>/dev/null; do :; done
 
+    $IPT -t filter -F MIHOMO_QUIC 2>/dev/null || :
+    $IPT -t filter -X MIHOMO_QUIC 2>/dev/null || :
     for chain in MIHOMO_EXTERNAL MIHOMO_LOCAL MIHOMO_DIVERT; do
         $IPT -t mangle -F "$chain" 2>/dev/null || :
         $IPT -t mangle -X "$chain" 2>/dev/null || :
@@ -24,10 +28,13 @@ clear_rules() {
     $IPT -t nat -X MIHOMO_DNS 2>/dev/null || :
 
     # Detach IPv6 jumps (best-effort)
+    while $IP6T -t filter -D OUTPUT -j MIHOMO_QUIC 2>/dev/null; do :; done
     while $IP6T -t mangle -D PREROUTING -j MIHOMO_EXTERNAL 2>/dev/null; do :; done
     while $IP6T -t mangle -D OUTPUT -j MIHOMO_LOCAL 2>/dev/null; do :; done
     while $IP6T -t nat -D OUTPUT -j MIHOMO_DNS 2>/dev/null; do :; done
 
+    $IP6T -t filter -F MIHOMO_QUIC 2>/dev/null || :
+    $IP6T -t filter -X MIHOMO_QUIC 2>/dev/null || :
     for chain in MIHOMO_EXTERNAL MIHOMO_LOCAL MIHOMO_DIVERT; do
         $IP6T -t mangle -F "$chain" 2>/dev/null || :
         $IP6T -t mangle -X "$chain" 2>/dev/null || :
@@ -56,8 +63,29 @@ collect_bypass_uids() {
     done <"$BYPASS_FILE" | sort -u
 }
 
+collect_quic_reject_uids() {
+    for _pkg in $QUIC_REJECT_PACKAGES; do
+        _uid=$(resolve_pkg_uid "$_pkg")
+        [ -n "$_uid" ] || continue
+        _skip=0
+        for _buid in $BYPASS_UIDS; do
+            if [ "$_buid" = "$_uid" ]; then
+                _skip=1
+                break
+            fi
+        done
+        if [ "$_skip" -eq 0 ]; then
+            printf '%s\n' "$_uid"
+        fi
+    done | sort -u
+}
+
 apply_ipv4() {
-    "$IP_BIN" route replace local default dev lo table "$ROUTE_TABLE" || return 1
+    # Bound loopback TPROXY TCP receive window (256 KiB) & MSS (1240) and local unsent buffer
+    # (64 KiB) so loopback sockets cannot over-buffer megabytes ahead of cross-border upload BDP.
+    printf '65536\n' >/proc/sys/net/ipv4/tcp_notsent_lowat 2>/dev/null || :
+    "$IP_BIN" route replace local default dev lo table "$ROUTE_TABLE" advmss 1240 window 262144 2>/dev/null ||
+        "$IP_BIN" route replace local default dev lo table "$ROUTE_TABLE" || return 1
     "$IP_BIN" rule add fwmark "$TPROXY_MARK/$TPROXY_MASK" pref "$RULE_PREF" lookup "$ROUTE_TABLE" || return 1
 
     # mangle MIHOMO_DIVERT
@@ -128,6 +156,23 @@ apply_ipv4() {
     $IPT -t mangle -I PREROUTING 1 -j MIHOMO_EXTERNAL || return 1
     $IPT -t mangle -A OUTPUT -j MIHOMO_LOCAL || return 1
     $IPT -t nat -A OUTPUT -j MIHOMO_DNS || return 1
+
+    # Gracefully reject UDP/443 QUIC for QQ/TIM/WeChat with real ICMP Port Unreachable so media upload falls back to TCP/443 in ~1ms
+    if [ -n "${QUIC_REJECT_UIDS:-}" ]; then
+        if $IPT -t filter -N MIHOMO_QUIC 2>/dev/null; then
+            _q4_ok=1
+            for _quid in $QUIC_REJECT_UIDS; do
+                $IPT -t filter -A MIHOMO_QUIC -m owner --uid-owner "$_quid" -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null || _q4_ok=0
+            done
+            if [ "$_q4_ok" -eq 1 ] && $IPT -t filter -I OUTPUT 1 -j MIHOMO_QUIC 2>/dev/null; then
+                :
+            else
+                while $IPT -t filter -D OUTPUT -j MIHOMO_QUIC 2>/dev/null; do :; done
+                $IPT -t filter -F MIHOMO_QUIC 2>/dev/null || :
+                $IPT -t filter -X MIHOMO_QUIC 2>/dev/null || :
+            fi
+        fi
+    fi
     return 0
 }
 
@@ -215,7 +260,68 @@ apply_ipv6_best_effort() {
 
     $IP6T -t mangle -I PREROUTING 1 -j MIHOMO_EXTERNAL 2>/dev/null || :
     $IP6T -t mangle -A OUTPUT -j MIHOMO_LOCAL 2>/dev/null || :
+
+    # Symmetric IPv6 UDP/443 QUIC reject for QQ/TIM/WeChat (best-effort)
+    if [ -n "${QUIC_REJECT_UIDS:-}" ]; then
+        if $IP6T -t filter -N MIHOMO_QUIC 2>/dev/null; then
+            _q6_ok=1
+            for _quid in $QUIC_REJECT_UIDS; do
+                $IP6T -t filter -A MIHOMO_QUIC -m owner --uid-owner "$_quid" -p udp --dport 443 -j REJECT --reject-with icmp6-port-unreachable 2>/dev/null || _q6_ok=0
+            done
+            if [ "$_q6_ok" -eq 1 ] && $IP6T -t filter -I OUTPUT 1 -j MIHOMO_QUIC 2>/dev/null; then
+                :
+            else
+                while $IP6T -t filter -D OUTPUT -j MIHOMO_QUIC 2>/dev/null; do :; done
+                $IP6T -t filter -F MIHOMO_QUIC 2>/dev/null || :
+                $IP6T -t filter -X MIHOMO_QUIC 2>/dev/null || :
+            fi
+        fi
+    fi
     return 0
+}
+
+is_runtime_ipv6_enabled() {
+    _cfg="$RUNTIME_DIR/config.yaml"
+    if [ ! -r "$_cfg" ]; then
+        return 0
+    fi
+    run_awk -v bom="$(printf '\357\273\277')" -v cr="$(printf '\r')" -v sq="'" '
+        {
+            line = $0
+            if (NR == 1 && index(line, bom) == 1) {
+                line = substr(line, length(bom) + 1)
+            }
+            sub(cr "$", "", line)
+            if (line ~ /^[ \t]/ || line ~ /^#/ || line ~ /^[ \t]*$/) next
+            colon = index(line, ":")
+            if (colon <= 1) next
+            key = substr(line, 1, colon - 1)
+            gsub(/^[ \t]+|[ \t]+$/, "", key)
+            if ((substr(key, 1, 1) == "\"" && substr(key, length(key), 1) == "\"") ||
+                (substr(key, 1, 1) == sq && substr(key, length(key), 1) == sq)) {
+                key = substr(key, 2, length(key) - 2)
+            }
+            if (key != "ipv6") next
+            val = substr(line, colon + 1)
+            gsub(/^[ \t]+/, "", val)
+            if (substr(val, 1, 1) == "\"" || substr(val, 1, 1) == sq) {
+                q = substr(val, 1, 1)
+                rest = substr(val, 2)
+                endq = index(rest, q)
+                if (endq > 0) val = substr(rest, 1, endq - 1)
+            } else {
+                sub(/[ \t]+#.*$/, "", val)
+                sub(/^#.*$/, "", val)
+            }
+            gsub(/^[ \t]+|[ \t]+$/, "", val)
+            if (tolower(val) == "true") {
+                enabled = 1
+            } else {
+                enabled = 0
+            }
+        }
+        END { exit(enabled ? 0 : 1) }
+    ' "$_cfg"
 }
 
 check_status() {
@@ -228,11 +334,14 @@ case "${1:-}" in
     apply)
         clear_rules
         BYPASS_UIDS=$(collect_bypass_uids)
+        QUIC_REJECT_UIDS=$(collect_quic_reject_uids)
         if ! apply_ipv4; then
             clear_rules
             exit 1
         fi
-        apply_ipv6_best_effort
+        if is_runtime_ipv6_enabled; then
+            apply_ipv6_best_effort
+        fi
         exit 0
         ;;
     clear)

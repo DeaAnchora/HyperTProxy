@@ -306,6 +306,7 @@ cmd_switch_profile() {
             emit_error "RELOAD_FAILED" "订阅已切换，但热重载运行中内核失败"
             exit 1
         fi
+        "$SH_BIN" "$SCRIPT_DIR/tproxy_rules.sh" apply >/dev/null 2>&1 || :
     fi
     _name=$(get_profile_name "$_id")
     notify_tile_sync
@@ -365,6 +366,7 @@ finalize_profile_raw() {
         chmod 600 "$RUNTIME_DIR/config.yaml" 2>/dev/null || :
         if is_mihomo_running; then
             if reload_running_config "$_fp_secret" "$RUNTIME_DIR/config.yaml"; then
+                "$SH_BIN" "$SCRIPT_DIR/tproxy_rules.sh" apply >/dev/null 2>&1 || :
                 notify_tile_sync
             fi
         fi

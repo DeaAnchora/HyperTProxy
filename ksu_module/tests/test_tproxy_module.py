@@ -17,8 +17,8 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE_DIR = ROOT / "ksu_module" / "module"
-DIST_ZIP = ROOT / "dist" / "mihomo_tproxy_ksu-v1.0.1.zip"
-DIST_APK = ROOT / "dist" / "HyperTProxy-v1.0.1.apk"
+DIST_ZIP = ROOT / "dist" / "mihomo_tproxy_ksu-v1.0.2.zip"
+DIST_APK = ROOT / "dist" / "HyperTProxy-v1.0.2.apk"
 
 SH_CANDIDATES = (
     r"C:\Program Files\Git\bin\sh.exe",
@@ -71,8 +71,8 @@ class TestTProxyModuleStaticAndScripts(unittest.TestCase):
         prop = (MODULE_DIR / "module.prop").read_text(encoding="utf-8")
         kv = dict(line.split("=", 1) for line in prop.splitlines() if "=" in line)
         self.assertEqual(kv["id"], "mihomo_tproxy_ksu")
-        self.assertEqual(kv["version"], "v1.0.1")
-        self.assertEqual(kv["versionCode"], "101")
+        self.assertEqual(kv["version"], "v1.0.2")
+        self.assertEqual(kv["versionCode"], "102")
         self.assertEqual(kv["author"], "chihayasoyo")
         self.assertIn("TPROXY", kv["description"])
 
@@ -111,6 +111,13 @@ class TestTProxyModuleStaticAndScripts(unittest.TestCase):
             "MIHOMO_EXTERNAL",
             "MIHOMO_LOCAL",
             "MIHOMO_DNS",
+            "MIHOMO_QUIC",
+            "collect_quic_reject_uids()",
+            "com.tencent.mobileqq",
+            "com.tencent.tim",
+            "com.tencent.mm",
+            "icmp-port-unreachable",
+            "icmp6-port-unreachable",
             "-m socket --transparent",
             '--on-port "$TPROXY_PORT"',
             "--tproxy-mark",
@@ -127,6 +134,7 @@ class TestTProxyModuleStaticAndScripts(unittest.TestCase):
             "-w 5",
             "-t mangle -C OUTPUT -j MIHOMO_LOCAL",
             "-t mangle -C PREROUTING -j MIHOMO_EXTERNAL",
+            "is_runtime_ipv6_enabled()",
         ):
             self.assertIn(token, rules)
         self.assertNotIn("multiport", rules)
@@ -389,6 +397,8 @@ class TestTProxyModuleStaticAndScripts(unittest.TestCase):
             self.assertIn("log-level: warning\n", merged)
             self.assertIn(
                 "  nameserver:\n"
+                "    - 1.1.1.1\n"
+                "    - 223.5.5.5\n"
                 "    - https://cloudflare-dns.com/dns-query\n"
                 "    - https://dns.alidns.com/dns-query\n",
                 merged,
@@ -1709,6 +1719,826 @@ class TestTProxyModuleStaticAndScripts(unittest.TestCase):
                 target = data_dir / "runtime" / fname
                 self.assertTrue(target.is_file(), f"Missing copied geodata {fname}")
                 self.assertEqual(target.read_bytes(), f"dummy-{fname}".encode("ascii"))
+
+    def test_config_merge_sniffer_ipv6_keepalive_and_dns_preservation(self) -> None:
+        sh = find_posix_sh()
+        if not sh:
+            self.skipTest("No POSIX sh available on host")
+
+        def run_merge(raw_yaml: str) -> str:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                raw_path = td_path / "raw.yaml"
+                out_path = td_path / "config.yaml"
+                raw_path.write_bytes(raw_yaml.encode("utf-8"))
+                env = os.environ.copy()
+                env["MIHOMO_TPROXY_BUSYBOX"] = "/nonexistent/busybox"
+                proc = subprocess.run(
+                    [
+                        sh,
+                        to_posix_path(MODULE_DIR / "bin" / "config_merge.sh"),
+                        to_posix_path(raw_path),
+                        to_posix_path(out_path),
+                        "rule",
+                        "0123456789abcdef0123456789abcdef",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                return out_path.read_text(encoding="utf-8")
+
+        def parse_yaml_strict(text: str) -> dict | None:
+            try:
+                import yaml  # type: ignore
+            except ImportError:
+                return None
+
+            class UniqueKeyLoader(yaml.SafeLoader):
+                pass
+
+            def construct_mapping(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict:
+                mapping = {}
+                for k_node, v_node in node.value:
+                    key = loader.construct_object(k_node, deep=deep)
+                    if key in mapping:
+                        raise AssertionError(f"Duplicate YAML mapping key: {key!r}")
+                    mapping[key] = loader.construct_object(v_node, deep=deep)
+                return mapping
+
+            UniqueKeyLoader.add_constructor(
+                yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, construct_mapping
+            )
+            return yaml.load(text, Loader=UniqueKeyLoader)
+
+        # Case 1: ipv6 omitted (defaults false), custom skip-domain (flow list),
+        # keepalive/hidden proxy-groups (block + flow + hidden after lazy/interval),
+        # dns proxy-server-nameserver + nameserver-policy without geosite:cn,private
+        raw_default_v6 = (
+            "sniffer:\n"
+            "  enable: true\n"
+            "  parse-pure-ip: true\n"
+            "  override-destination: true\n"
+            "  skip-domain: ['custom.example.com', '+.QQ.com', \"cn.example.com\"]\n"
+            "dns:\n"
+            "  enable: true\n"
+            "  proxy-server-nameserver: [1.1.1.1, 223.5.5.5]\n"
+            "  nameserver-policy:\n"
+            "    '+.qq.com':\n"
+            "      - 223.5.5.5\n"
+            "      - 119.29.29.29\n"
+            "    '+.mihoyo.com': [223.5.5.5, 119.29.29.29]\n"
+            "    '+.single.example': 119.29.29.29\n"
+            "proxies:\n"
+            "  - name: 'NodeA'\n"
+            "    type: direct\n"
+            "proxy-groups:\n"
+            "  - name: '阿里云-深圳-保活'\n"
+            "    type: fallback\n"
+            "    hidden: true\n"
+            "    proxies:\n"
+            "      - 'NodeA'\n"
+            "    interval: 90\n"
+            "    lazy: false\n"
+            "  - name: '后台探测组'\n"
+            "    type: fallback\n"
+            "    interval: 90\n"
+            "    lazy: false\n"
+            "    hidden: true\n"
+            "    proxies:\n"
+            "      - 'NodeA'\n"
+            "  - name: 'HK-KeepAlive'\n"
+            "    type: url-test\n"
+            "    interval: 120\n"
+            "    lazy: false\n"
+            "    proxies:\n"
+            "      - 'NodeA'\n"
+            "  - { name: 'US-keepalive', type: fallback, interval: 90, lazy: false, proxies: ['NodeA'] }\n"
+            "  - { name: 'HiddenFlow', type: url-test, interval: 180, lazy: false, hidden: true, proxies: ['NodeA'] }\n"
+            "  - name: '普通选择'\n"
+            "    type: url-test\n"
+            "    interval: 90\n"
+            "    lazy: false\n"
+            "    proxies:\n"
+            "      - '阿里云-深圳-保活'\n"
+            "      - 'NodeA'\n"
+            "  - { name: 'VisibleFlow', type: url-test, interval: 150, lazy: false, hidden: false, proxies: ['NodeA'] }\n"
+            "proxy-providers:\n"
+            "  sub1:\n"
+            "    type: http\n"
+            "    interval: 120\n"
+            "    health-check:\n"
+            "      enable: true\n"
+            "      interval: 90\n"
+            "      lazy: false\n"
+            "rules:\n"
+            "  - MATCH,DIRECT\n"
+        )
+        merged1 = run_merge(raw_default_v6)
+        self.assertIn("\nipv6: false\n", merged1)
+        self.assertIn("\n  ipv6: false\n", merged1)
+        self.assertIn("  parse-pure-ip: true\n", merged1)
+        self.assertIn("  override-destination: false\n", merged1)
+        self.assertIn("    HTTP:\n      ports: [80, 8080-8880]\n      override-destination: false\n", merged1)
+        self.assertIn("    TLS:\n      ports: [443, 8443]\n      override-destination: true\n", merged1)
+        self.assertIn("    QUIC:\n      ports: [443, 8443]\n      override-destination: false\n", merged1)
+
+        for required_domain in (
+            "custom.example.com",
+            "cn.example.com",
+            "Mijia Cloud",
+            "+.push.apple.com",
+            "+.lan",
+            "+.local",
+            "+.weixin.qq.com",
+            "+.wechat.com",
+            "+.weixin.com",
+            "+.servicewechat.com",
+            "+.wechatos.net",
+            "+.wechatpay.cn",
+            "+.weixinbridge.com",
+            "+.weixinsxy.com",
+            "+.qq.com.cn",
+            "+.ftn5k.com",
+            "+.tenpay.com",
+            "+.tencent-cloud.net",
+        ):
+            self.assertIn(f"    - '{required_domain}'\n", merged1)
+        # Pure image/avatar CDN domains removed from built-in fallback skip-domain so TLS SNI resolves in Shenzhen
+        for removed_media_domain in ("+.qpic.cn", "+.qlogo.cn"):
+            self.assertNotIn(f"    - '{removed_media_domain}'\n", merged1)
+        # Case-insensitive dedup of +.QQ.com vs +.qq.com
+        self.assertEqual(merged1.lower().count("    - '+.qq.com'\n"), 1)
+
+        # Keepalive / hidden groups preserved verbatim; visible groups & proxy-providers still rewritten
+        self.assertIn(
+            "  - name: '阿里云-深圳-保活'\n    type: fallback\n    hidden: true\n    proxies:\n      - 'NodeA'\n    interval: 90\n    lazy: false\n",
+            merged1,
+        )
+        self.assertIn(
+            "  - name: '后台探测组'\n    type: fallback\n    interval: 90\n    lazy: false\n    hidden: true\n",
+            merged1,
+        )
+        self.assertIn(
+            "  - name: 'HK-KeepAlive'\n    type: url-test\n    interval: 120\n    lazy: false\n",
+            merged1,
+        )
+        self.assertIn(
+            "  - { name: 'US-keepalive', type: fallback, interval: 90, lazy: false, proxies: ['NodeA'] }\n",
+            merged1,
+        )
+        self.assertIn(
+            "  - { name: 'HiddenFlow', type: url-test, interval: 180, lazy: false, hidden: true, proxies: ['NodeA'] }\n",
+            merged1,
+        )
+        self.assertIn(
+            "  - name: '普通选择'\n    type: url-test\n    interval: 600\n    lazy: true\n",
+            merged1,
+        )
+        self.assertIn(
+            "  - { name: 'VisibleFlow', type: url-test, interval: 600, lazy: true, hidden: false, proxies: ['NodeA'] }\n",
+            merged1,
+        )
+        self.assertIn("  sub1:\n    type: http\n    interval: 600\n", merged1)
+        self.assertIn("      interval: 600\n      lazy: true\n", merged1)
+
+        # DNS proxy-server-nameserver & nameserver-policy + fallback geosite:cn,private
+        self.assertIn("  proxy-server-nameserver:\n    - 1.1.1.1\n    - 223.5.5.5\n", merged1)
+        self.assertIn("    '+.qq.com':\n      - 223.5.5.5\n      - 119.29.29.29\n", merged1)
+        self.assertIn("    '+.mihoyo.com':\n      - 223.5.5.5\n      - 119.29.29.29\n", merged1)
+        self.assertIn("    '+.single.example':\n      - 119.29.29.29\n", merged1)
+        self.assertIn(
+            "    'geosite:cn,private':\n"
+            "      - 223.5.5.5\n"
+            "      - 119.29.29.29\n"
+            "      - https://dns.alidns.com/dns-query\n"
+            "      - https://doh.pub/dns-query\n",
+            merged1,
+        )
+        parsed1 = parse_yaml_strict(merged1)
+        if parsed1 is not None:
+            self.assertFalse(parsed1["ipv6"])
+            self.assertFalse(parsed1["dns"]["ipv6"])
+            self.assertEqual(parsed1["dns"]["proxy-server-nameserver"], ["1.1.1.1", "223.5.5.5"])
+            self.assertIn("geosite:cn,private", parsed1["dns"]["nameserver-policy"])
+
+        # Case 2: explicit ipv6: "TRUE" # comment AND custom geosite:cn,private (must not duplicate key)
+        raw_v6_true = (
+            'ipv6: "TRUE" # enable ipv6\n'
+            "dns:\n"
+            "  enable: true\n"
+            "  nameserver-policy:\n"
+            "    'geosite:cn,private':\n"
+            "      - 223.5.5.5\n"
+            "    '+.example.cn':\n"
+            "      - 119.29.29.29\n"
+            "proxies: []\n"
+            "rules:\n"
+            "  - MATCH,DIRECT\n"
+        )
+        merged2 = run_merge(raw_v6_true)
+        self.assertIn("\nipv6: true\n", merged2)
+        self.assertIn("\n  ipv6: true\n", merged2)
+        self.assertEqual(merged2.count("'geosite:cn,private':"), 1)
+        self.assertIn("    'geosite:cn,private':\n      - 223.5.5.5\n", merged2)
+        self.assertNotIn("https://doh.pub/dns-query", merged2)
+        parsed2 = parse_yaml_strict(merged2)
+        if parsed2 is not None:
+            self.assertTrue(parsed2["ipv6"])
+            self.assertTrue(parsed2["dns"]["ipv6"])
+            self.assertEqual(parsed2["dns"]["nameserver-policy"]["geosite:cn,private"], ["223.5.5.5"])
+
+    def test_config_merge_cn_return_clash_end_to_end(self) -> None:
+        sh = find_posix_sh()
+        if not sh:
+            self.skipTest("No POSIX sh available on host")
+
+        cn_return_sample = (
+            "# Clash Meta / Clash Verge (Mihomo) 通用回国分流配置\n"
+            "mixed-port: 7897\n"
+            "allow-lan: true\n"
+            'bind-address: "*"\n'
+            "mode: rule\n"
+            "log-level: info\n"
+            "ipv6: false\n"
+            "unified-delay: true\n"
+            "tcp-concurrent: true\n"
+            "\n"
+            "sniffer:\n"
+            "  enable: true\n"
+            "  force-dns-mapping: true\n"
+            "  parse-pure-ip: false\n"
+            "  override-destination: false\n"
+            "  sniff:\n"
+            "    HTTP:\n"
+            "      ports: [80, 8080-8880]\n"
+            "      override-destination: false\n"
+            "    TLS:\n"
+            "      ports: [443, 8443]\n"
+            "    QUIC:\n"
+            "      ports: [443, 8443]\n"
+            "  skip-domain:\n"
+            '    - "Mijia Cloud"\n'
+            '    - "+.push.apple.com"\n'
+            '    - "+.lan"\n'
+            '    - "+.local"\n'
+            '    - "cn.example.com"\n'
+            '    - "sub.example.com"\n'
+            '    - "rd.example.com"\n'
+            '    - "+.weixin.qq.com"\n'
+            '    - "+.wechat.com"\n'
+            '    - "+.weixin.com"\n'
+            '    - "+.servicewechat.com"\n'
+            '    - "+.wechatos.net"\n'
+            '    - "+.wechatpay.cn"\n'
+            '    - "+.weixinbridge.com"\n'
+            '    - "+.weixinsxy.com"\n'
+            '    - "+.qq.com"\n'
+            '    - "+.tenpay.com"\n'
+            '    - "+.tencent-cloud.net"\n'
+            "\n"
+            "dns:\n"
+            "  enable: true\n"
+            "  ipv6: false\n"
+            "  enhanced-mode: fake-ip\n"
+            "  fake-ip-range: 198.18.0.1/16\n"
+            "  default-nameserver:\n"
+            "    - 1.1.1.1\n"
+            "    - 8.8.8.8\n"
+            "    - 223.5.5.5\n"
+            "  proxy-server-nameserver:\n"
+            "    - 1.1.1.1\n"
+            "    - 8.8.8.8\n"
+            "    - 223.5.5.5\n"
+            "  nameserver:\n"
+            "    - https://cloudflare-dns.com/dns-query\n"
+            "    - https://dns.google/dns-query\n"
+            "  nameserver-policy:\n"
+            '    "+.cn":\n'
+            "      - 223.5.5.5\n"
+            "      - 119.29.29.29\n"
+            '    "+.qq.com":\n'
+            "      - 223.5.5.5\n"
+            "      - 119.29.29.29\n"
+            '    "+.wechat.com":\n'
+            "      - 223.5.5.5\n"
+            "      - 119.29.29.29\n"
+            "    # 国内游戏\n"
+            '    "+.mihoyo.com": [223.5.5.5, 119.29.29.29]\n'
+            '    "+.geetest.net": [223.5.5.5, 119.29.29.29]\n'
+            "  fake-ip-filter:\n"
+            '    - "*.lan"\n'
+            "\n"
+            "proxies:\n"
+            '  - name: "阿里云-深圳"\n'
+            "    type: hysteria2\n"
+            "    server: cn.example.com\n"
+            "    port: 38443\n"
+            '    password: "__HY2_AUTH__"\n'
+            "    sni: cn.example.com\n"
+            "    skip-cert-verify: true\n"
+            "    udp: true\n"
+            "\n"
+            "proxy-groups:\n"
+            '  - name: "微信"\n'
+            "    type: select\n"
+            "    proxies:\n"
+            '      - "阿里云-深圳"\n'
+            "      - DIRECT\n"
+            '  - name: "QQ"\n'
+            "    type: select\n"
+            "    proxies:\n"
+            '      - "阿里云-深圳"\n'
+            "      - DIRECT\n"
+            "  # 后台隐形保活探测\n"
+            '  - name: "阿里云-深圳-保活"\n'
+            "    type: fallback\n"
+            "    hidden: true\n"
+            "    proxies:\n"
+            '      - "阿里云-深圳"\n'
+            '    url: "https://connectivitycheck.platform.hicloud.com/generate_204"\n'
+            "    interval: 90\n"
+            "    timeout: 5000\n"
+            "    lazy: false\n"
+            "\n"
+            "rules:\n"
+            "  - DOMAIN,cn.example.com,DIRECT\n"
+            "  - DOMAIN-SUFFIX,qq.com,QQ\n"
+            "  - DOMAIN-SUFFIX,wechat.com,微信\n"
+            "  - MATCH,DIRECT\n"
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            raw_path = td_path / "cn-return-clash.yaml"
+            out_path = td_path / "config.yaml"
+            raw_path.write_text(cn_return_sample, encoding="utf-8", newline="\n")
+
+            env = os.environ.copy()
+            env["MIHOMO_TPROXY_BUSYBOX"] = "/nonexistent/busybox"
+            proc = subprocess.run(
+                [
+                    sh,
+                    to_posix_path(MODULE_DIR / "bin" / "config_merge.sh"),
+                    to_posix_path(raw_path),
+                    to_posix_path(out_path),
+                    "rule",
+                    "fedcba9876543210fedcba9876543210",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            merged = out_path.read_text(encoding="utf-8")
+
+            self.assertIn("ipv6: false\n", merged)
+            self.assertIn("  ipv6: false\n", merged)
+            self.assertIn("  enhanced-mode: redir-host\n", merged)
+            self.assertNotIn("enhanced-mode: fake-ip", merged)
+            self.assertIn("  parse-pure-ip: true\n", merged)
+            self.assertIn("  override-destination: false\n", merged)
+            self.assertIn("    HTTP:\n      ports: [80, 8080-8880]\n      override-destination: false\n", merged)
+            self.assertIn("    TLS:\n      ports: [443, 8443]\n      override-destination: true\n", merged)
+            self.assertIn("    QUIC:\n      ports: [443, 8443]\n      override-destination: false\n", merged)
+            self.assertIn("    - 'cn.example.com'\n", merged)
+            self.assertIn("    - '+.weixin.qq.com'\n", merged)
+            self.assertIn("    - '+.qq.com.cn'\n", merged)
+            self.assertIn("    - '+.ftn5k.com'\n", merged)
+            for media_dom in ("+.qpic.cn", "+.qlogo.cn"):
+                self.assertNotIn(f"    - '{media_dom}'\n", merged)
+            self.assertIn("  proxy-server-nameserver:\n    - 1.1.1.1\n    - 8.8.8.8\n    - 223.5.5.5\n", merged)
+            self.assertIn("    '+.qq.com':\n      - 223.5.5.5\n      - 119.29.29.29\n", merged)
+            self.assertIn("    '+.mihoyo.com':\n      - 223.5.5.5\n      - 119.29.29.29\n", merged)
+            self.assertIn("    'geosite:cn,private':\n", merged)
+            self.assertIn('  - name: "阿里云-深圳-保活"\n    type: fallback\n    hidden: true\n', merged)
+            self.assertIn("    interval: 90\n    timeout: 5000\n    lazy: false\n", merged)
+
+            try:
+                import yaml  # type: ignore
+
+                data = yaml.safe_load(merged)
+                self.assertFalse(data["ipv6"])
+                self.assertFalse(data["dns"]["ipv6"])
+                self.assertTrue(data["sniffer"]["parse-pure-ip"])
+                self.assertFalse(data["sniffer"]["override-destination"])
+                self.assertFalse(data["sniffer"]["sniff"]["HTTP"]["override-destination"])
+                self.assertTrue(data["sniffer"]["sniff"]["TLS"]["override-destination"])
+                self.assertFalse(data["sniffer"]["sniff"]["QUIC"]["override-destination"])
+                self.assertEqual(len(data["sniffer"]["skip-domain"]), 20)
+                self.assertEqual(data["dns"]["proxy-server-nameserver"], ["1.1.1.1", "8.8.8.8", "223.5.5.5"])
+                self.assertIn("+.qq.com", data["dns"]["nameserver-policy"])
+                self.assertIn("+.mihoyo.com", data["dns"]["nameserver-policy"])
+                self.assertIn("geosite:cn,private", data["dns"]["nameserver-policy"])
+                ka_group = [g for g in data["proxy-groups"] if g["name"] == "阿里云-深圳-保活"][0]
+                self.assertTrue(ka_group["hidden"])
+                self.assertEqual(ka_group["interval"], 90)
+                self.assertFalse(ka_group["lazy"])
+            except ImportError:
+                pass
+
+    def test_tproxy_rules_respects_runtime_config_ipv6_toggle(self) -> None:
+        sh = find_posix_sh()
+        if not sh:
+            self.skipTest("No POSIX sh available on host")
+
+        def run_apply_with_config(cfg_content: str) -> tuple[int, list[str], list[str], list[str]]:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                data_dir = td_path / "data"
+                runtime_dir = data_dir / "runtime"
+                runtime_dir.mkdir(parents=True)
+                (runtime_dir / "config.yaml").write_text(cfg_content, encoding="utf-8", newline="\n")
+
+                stubs = td_path / "stubs"
+                stubs.mkdir()
+                v4_log = td_path / "v4.log"
+                v6_log = td_path / "v6.log"
+                ip_log = td_path / "ip.log"
+
+                ipt_stub = stubs / "iptables"
+                ipt_stub.write_text(
+                    "#!/bin/sh\n"
+                    f'printf "%s\\n" "$*" >> "{to_posix_path(v4_log)}"\n'
+                    'case " $* " in *" -D "*) exit 1 ;; esac\n'
+                    "exit 0\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                ip6t_stub = stubs / "ip6tables"
+                ip6t_stub.write_text(
+                    "#!/bin/sh\n"
+                    f'printf "%s\\n" "$*" >> "{to_posix_path(v6_log)}"\n'
+                    'case " $* " in *" -D "*) exit 1 ;; esac\n'
+                    "exit 0\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                ip_stub = stubs / "ip"
+                ip_stub.write_text(
+                    "#!/bin/sh\n"
+                    f'printf "%s\\n" "$*" >> "{to_posix_path(ip_log)}"\n'
+                    'if [ "$1" = "rule" ] && [ "$2" = "del" ]; then exit 1; fi\n'
+                    'if [ "$1" = "-6" ] && [ "$2" = "rule" ] && [ "$3" = "del" ]; then exit 1; fi\n'
+                    "exit 0\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+
+                env = os.environ.copy()
+                env["MIHOMO_TPROXY_DATA_DIR"] = to_posix_path(data_dir)
+                env["MIHOMO_TPROXY_BUSYBOX"] = "/nonexistent/busybox"
+                env["MIHOMO_TPROXY_IPTABLES"] = to_posix_path(ipt_stub)
+                env["MIHOMO_TPROXY_IP6TABLES"] = to_posix_path(ip6t_stub)
+                env["MIHOMO_TPROXY_IP"] = to_posix_path(ip_stub)
+                env["MIHOMO_TPROXY_SH"] = to_posix_path(Path(sh))
+
+                proc = subprocess.run(
+                    [sh, to_posix_path(MODULE_DIR / "bin" / "tproxy_rules.sh"), "apply"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=False,
+                )
+                v4_lines = v4_log.read_text(encoding="utf-8").splitlines() if v4_log.exists() else []
+                v6_lines = v6_log.read_text(encoding="utf-8").splitlines() if v6_log.exists() else []
+                ip_lines = ip_log.read_text(encoding="utf-8").splitlines() if ip_log.exists() else []
+                return proc.returncode, v4_lines, v6_lines, ip_lines
+
+        # ipv6: false -> IPv4 applied, IPv6 cleaned but NOT re-applied
+        rc_off, v4_off, v6_off, ip_off = run_apply_with_config("mode: rule\nipv6: false\n")
+        self.assertEqual(rc_off, 0)
+        self.assertIn("-w 5 -t mangle -I PREROUTING 1 -j MIHOMO_EXTERNAL", v4_off)
+        self.assertFalse(any(" -N " in l or " -A " in l or " -I " in l for l in v6_off), v6_off)
+        self.assertFalse(any(l.startswith("-6 rule add ") or l.startswith("-6 route replace ") for l in ip_off), ip_off)
+        self.assertTrue(any(l.startswith("-6 rule del ") for l in ip_off))
+
+        # ipv6: true -> IPv4 and IPv6 both applied
+        rc_on, _, v6_on, ip_on = run_apply_with_config("mode: rule\nipv6: true # enabled\n")
+        self.assertEqual(rc_on, 0)
+        self.assertTrue(any("-t mangle -I PREROUTING 1 -j MIHOMO_EXTERNAL" in l for l in v6_on))
+        self.assertTrue(any("-t mangle -A OUTPUT -j MIHOMO_LOCAL" in l for l in v6_on))
+        self.assertTrue(any(l.startswith("-6 rule add ") for l in ip_on))
+        self.assertTrue(any(l.startswith("-6 route replace ") for l in ip_on))
+
+    def test_tproxy_rules_quic_reject_for_qq_tim_wechat_and_bypass_exclusion(self) -> None:
+        sh = find_posix_sh()
+        if not sh:
+            self.skipTest("No POSIX sh available on host")
+
+        def run_rules(action: str, ipv6_enabled: bool, bypass_pkgs: list[str]) -> tuple[int, list[str], list[str]]:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                data_dir = td_path / "data"
+                runtime_dir = data_dir / "runtime"
+                state_dir = data_dir / "state"
+                runtime_dir.mkdir(parents=True)
+                state_dir.mkdir(parents=True)
+                (runtime_dir / "config.yaml").write_text(
+                    f"mode: rule\nipv6: {'true' if ipv6_enabled else 'false'}\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                (state_dir / "bypass_packages.txt").write_text(
+                    "\n".join(bypass_pkgs) + ("\n" if bypass_pkgs else ""),
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                pkgs_list = td_path / "packages.list"
+                pkgs_list.write_text(
+                    "com.tencent.mobileqq 10201 0 /data/user/0/com.tencent.mobileqq default:targetSdkVersion=34\n"
+                    "com.tencent.mm 10202 0 /data/user/0/com.tencent.mm default:targetSdkVersion=34\n"
+                    "com.tencent.tim 10203 0 /data/user/0/com.tencent.tim default:targetSdkVersion=34\n"
+                    "com.example.other 10300 0 /data/user/0/com.example.other default:targetSdkVersion=34\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+
+                stubs = td_path / "stubs"
+                stubs.mkdir()
+                v4_log = td_path / "v4.log"
+                v6_log = td_path / "v6.log"
+
+                ipt_stub = stubs / "iptables"
+                ipt_stub.write_text(
+                    "#!/bin/sh\n"
+                    f'printf "%s\\n" "$*" >> "{to_posix_path(v4_log)}"\n'
+                    'case " $* " in *" -D "*) exit 1 ;; esac\n'
+                    "exit 0\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                ip6t_stub = stubs / "ip6tables"
+                ip6t_stub.write_text(
+                    "#!/bin/sh\n"
+                    f'printf "%s\\n" "$*" >> "{to_posix_path(v6_log)}"\n'
+                    'case " $* " in *" -D "*) exit 1 ;; esac\n'
+                    "exit 0\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                ip_stub = stubs / "ip"
+                ip_stub.write_text(
+                    "#!/bin/sh\n"
+                    'if [ "$1" = "rule" ] && [ "$2" = "del" ]; then exit 1; fi\n'
+                    'if [ "$1" = "-6" ] && [ "$2" = "rule" ] && [ "$3" = "del" ]; then exit 1; fi\n'
+                    "exit 0\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+
+                env = os.environ.copy()
+                env["MIHOMO_TPROXY_DATA_DIR"] = to_posix_path(data_dir)
+                env["MIHOMO_TPROXY_BUSYBOX"] = "/nonexistent/busybox"
+                env["MIHOMO_TPROXY_IPTABLES"] = to_posix_path(ipt_stub)
+                env["MIHOMO_TPROXY_IP6TABLES"] = to_posix_path(ip6t_stub)
+                env["MIHOMO_TPROXY_IP"] = to_posix_path(ip_stub)
+                env["MIHOMO_TPROXY_PACKAGES_LIST"] = to_posix_path(pkgs_list)
+                env["MIHOMO_TPROXY_SH"] = to_posix_path(Path(sh))
+
+                proc = subprocess.run(
+                    [sh, to_posix_path(MODULE_DIR / "bin" / "tproxy_rules.sh"), action],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=False,
+                )
+                v4_lines = v4_log.read_text(encoding="utf-8").splitlines() if v4_log.exists() else []
+                v6_lines = v6_log.read_text(encoding="utf-8").splitlines() if v6_log.exists() else []
+                return proc.returncode, v4_lines, v6_lines
+
+        # 1. apply with ipv6=false and com.tencent.tim bypassed
+        rc_v4, v4_lines, v6_lines = run_rules("apply", ipv6_enabled=False, bypass_pkgs=["com.tencent.tim"])
+        self.assertEqual(rc_v4, 0)
+        v4_joined = "\n".join(v4_lines)
+        self.assertIn("-t filter -N MIHOMO_QUIC", v4_joined)
+        self.assertIn("-t filter -A MIHOMO_QUIC -m owner --uid-owner 10201 -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable", v4_joined)
+        self.assertIn("-t filter -A MIHOMO_QUIC -m owner --uid-owner 10202 -p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable", v4_joined)
+        self.assertIn("-t filter -I OUTPUT 1 -j MIHOMO_QUIC", v4_joined)
+        # Bypassed TIM (10203) and unrelated app (10300) must NOT be added to MIHOMO_QUIC
+        self.assertNotIn("MIHOMO_QUIC -m owner --uid-owner 10203", v4_joined)
+        self.assertNotIn("MIHOMO_QUIC -m owner --uid-owner 10300", v4_joined)
+        # Only UDP 443 is rejected; voice/video UDP ports untouched
+        quic_add_lines = [l for l in v4_lines if "-A MIHOMO_QUIC " in l]
+        self.assertEqual(len(quic_add_lines), 2)
+        for qline in quic_add_lines:
+            self.assertIn("-p udp --dport 443 -j REJECT --reject-with icmp-port-unreachable", qline)
+        # IPv6 disabled -> no IPv6 MIHOMO_QUIC added
+        self.assertFalse(any("-N MIHOMO_QUIC" in l or "-A MIHOMO_QUIC" in l for l in v6_lines))
+
+        # 2. apply with ipv6=true -> symmetric IPv6 MIHOMO_QUIC with icmp6-port-unreachable
+        rc_v6, _, v6_on_lines = run_rules("apply", ipv6_enabled=True, bypass_pkgs=["com.tencent.tim"])
+        self.assertEqual(rc_v6, 0)
+        v6_on_joined = "\n".join(v6_on_lines)
+        self.assertIn("-t filter -N MIHOMO_QUIC", v6_on_joined)
+        self.assertIn("-t filter -A MIHOMO_QUIC -m owner --uid-owner 10201 -p udp --dport 443 -j REJECT --reject-with icmp6-port-unreachable", v6_on_joined)
+        self.assertIn("-t filter -A MIHOMO_QUIC -m owner --uid-owner 10202 -p udp --dport 443 -j REJECT --reject-with icmp6-port-unreachable", v6_on_joined)
+        self.assertIn("-t filter -I OUTPUT 1 -j MIHOMO_QUIC", v6_on_joined)
+        self.assertNotIn("MIHOMO_QUIC -m owner --uid-owner 10203", v6_on_joined)
+
+        # 3. clear removes filter OUTPUT MIHOMO_QUIC symmetrically for IPv4 & IPv6
+        rc_clr, clr_v4, clr_v6 = run_rules("clear", ipv6_enabled=True, bypass_pkgs=[])
+        self.assertEqual(rc_clr, 0)
+        for clr_lines in (clr_v4, clr_v6):
+            joined = "\n".join(clr_lines)
+            self.assertIn("-t filter -D OUTPUT -j MIHOMO_QUIC", joined)
+            self.assertIn("-t filter -F MIHOMO_QUIC", joined)
+            self.assertIn("-t filter -X MIHOMO_QUIC", joined)
+
+    def test_tproxy_ctl_switch_profile_and_install_raw_sync_ipv6_rules(self) -> None:
+        sh = find_posix_sh()
+        if not sh:
+            self.skipTest("No POSIX sh available on host")
+
+        reloads: list[str] = []
+
+        class ReloadHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_PUT(self) -> None:
+                clen = int(self.headers.get("Content-Length", "0"))
+                reloads.append(self.rfile.read(clen).decode("utf-8", errors="replace"))
+                self.send_response(204)
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+        server = HTTPServer(("127.0.0.1", 0), ReloadHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        msys_pid = ""
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                data_dir = td_path / "data"
+                stubs = td_path / "stubs"
+                stubs.mkdir()
+                v6_log = td_path / "v6.log"
+                ip_log = td_path / "ip.log"
+
+                nc_py = stubs / "nc_bridge.py"
+                nc_py.write_text(
+                    "import socket, sys\n"
+                    "args = sys.argv[1:]\n"
+                    "timeout = 5.0\n"
+                    "i = 0\n"
+                    "while i < len(args):\n"
+                    "    if args[i] == '-w' and i + 1 < len(args):\n"
+                    "        timeout = float(args[i + 1]); i += 2\n"
+                    "    else:\n"
+                    "        break\n"
+                    "host, port = args[i], int(args[i + 1])\n"
+                    "data = sys.stdin.buffer.read()\n"
+                    "with socket.create_connection((host, port), timeout=timeout) as s:\n"
+                    "    s.settimeout(timeout)\n"
+                    "    if data:\n"
+                    "        s.sendall(data)\n"
+                    "    s.shutdown(socket.SHUT_WR)\n"
+                    "    while True:\n"
+                    "        chunk = s.recv(4096)\n"
+                    "        if not chunk:\n"
+                    "            break\n"
+                    "        sys.stdout.buffer.write(chunk)\n"
+                    "    sys.stdout.buffer.flush()\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                py_posix = to_posix_path(Path(sys.executable))
+                busybox_stub = stubs / "busybox"
+                busybox_stub.write_text(
+                    "#!/bin/sh\n"
+                    'cmd="$1"; shift\n'
+                    'case "$cmd" in\n'
+                    f'  nc) exec "{py_posix}" "{to_posix_path(nc_py)}" "$@" ;;\n'
+                    '  awk) exec awk "$@" ;;\n'
+                    '  base64) exec base64 "$@" ;;\n'
+                    '  hexdump) exit 1 ;;\n'
+                    '  *) exec "$cmd" "$@" ;;\n'
+                    "esac\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                ipt_stub = stubs / "iptables"
+                ipt_stub.write_text(
+                    "#!/bin/sh\n"
+                    'case " $* " in *" -D "*) exit 1 ;; esac\n'
+                    "exit 0\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                ip6t_stub = stubs / "ip6tables"
+                ip6t_stub.write_text(
+                    "#!/bin/sh\n"
+                    f'printf "%s\\n" "$*" >> "{to_posix_path(v6_log)}"\n'
+                    'case " $* " in *" -D "*) exit 1 ;; esac\n'
+                    "exit 0\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                ip_stub = stubs / "ip"
+                ip_stub.write_text(
+                    "#!/bin/sh\n"
+                    f'printf "%s\\n" "$*" >> "{to_posix_path(ip_log)}"\n'
+                    'if [ "$1" = "rule" ] && [ "$2" = "del" ]; then exit 1; fi\n'
+                    'if [ "$1" = "-6" ] && [ "$2" = "rule" ] && [ "$3" = "del" ]; then exit 1; fi\n'
+                    "exit 0\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                mihomo_stub = stubs / "mihomo"
+                mihomo_stub.write_text(
+                    "#!/bin/sh\n"
+                    'if [ "$1" = "-t" ]; then exit 0; fi\n'
+                    'if [ "$1" = "-v" ]; then echo "Mihomo Meta v1.19.36 linux arm64"; exit 0; fi\n'
+                    "sleep 30\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+
+                env = os.environ.copy()
+                env["MIHOMO_TPROXY_DATA_DIR"] = to_posix_path(data_dir)
+                env["MIHOMO_TPROXY_BUSYBOX"] = to_posix_path(busybox_stub)
+                env["MIHOMO_TPROXY_CURL"] = ""
+                env["MIHOMO_TPROXY_API_PORT"] = str(port)
+                env["MIHOMO_TPROXY_IPTABLES"] = to_posix_path(ipt_stub)
+                env["MIHOMO_TPROXY_IP6TABLES"] = to_posix_path(ip6t_stub)
+                env["MIHOMO_TPROXY_IP"] = to_posix_path(ip_stub)
+                env["MIHOMO_TPROXY_BIN"] = to_posix_path(mihomo_stub)
+                env["MIHOMO_TPROXY_SH"] = to_posix_path(Path(sh))
+                env["MIHOMO_TPROXY_NO_BROADCAST"] = "1"
+
+                ctl = to_posix_path(MODULE_DIR / "bin" / "tproxy_ctl.sh")
+
+                # Seed two profiles: sub_v4 (ipv6: false) and sub_v6 (ipv6: true)
+                for pid, label, v6_flag in (("sub_v4", "IPv4Only", "false"), ("sub_v6", "DualStack", "true")):
+                    nb64 = base64.b64encode(label.encode("utf-8")).decode("ascii")
+                    ub64 = base64.b64encode(f"https://example.com/{pid}".encode("utf-8")).decode("ascii")
+                    subprocess.run([sh, ctl, "save-profile", pid, nb64, ub64], capture_output=True, text=True, env=env, check=True)
+                    (data_dir / "profiles" / pid / "raw.yaml").write_text(
+                        f"ipv6: {v6_flag}\nproxies: []\nrules:\n  - MATCH,DIRECT\n",
+                        encoding="utf-8",
+                        newline="\n",
+                    )
+
+                pid_out = subprocess.run(
+                    [sh, "-c", f'"{to_posix_path(mihomo_stub)}" </dev/null >/dev/null 2>&1 & echo $!'],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                msys_pid = pid_out.stdout.strip()
+                (data_dir / "state" / "mihomo.pid").write_text(f"{msys_pid}\n", encoding="utf-8", newline="\n")
+
+                # 1. Switch to ipv6: false profile -> reload + apply rules without IPv6 TPROXY
+                res_v4 = subprocess.run([sh, ctl, "switch-profile", "sub_v4"], capture_output=True, text=True, env=env, check=False)
+                self.assertEqual(res_v4.returncode, 0, res_v4.stdout + res_v4.stderr)
+                self.assertTrue(json.loads(res_v4.stdout.strip())["ok"])
+                v6_after_v4 = v6_log.read_text(encoding="utf-8").splitlines()
+                ip_after_v4 = ip_log.read_text(encoding="utf-8").splitlines()
+                self.assertFalse(any(" -A " in l or " -I " in l for l in v6_after_v4), v6_after_v4)
+                self.assertFalse(any(l.startswith("-6 rule add ") for l in ip_after_v4), ip_after_v4)
+
+                # 2. Switch to ipv6: true profile -> reload + apply rules WITH IPv6 TPROXY
+                v6_log.write_text("", encoding="utf-8")
+                ip_log.write_text("", encoding="utf-8")
+                res_v6 = subprocess.run([sh, ctl, "switch-profile", "sub_v6"], capture_output=True, text=True, env=env, check=False)
+                self.assertEqual(res_v6.returncode, 0, res_v6.stdout + res_v6.stderr)
+                self.assertTrue(json.loads(res_v6.stdout.strip())["ok"])
+                v6_after_v6 = v6_log.read_text(encoding="utf-8").splitlines()
+                ip_after_v6 = ip_log.read_text(encoding="utf-8").splitlines()
+                self.assertTrue(any("-t mangle -A OUTPUT -j MIHOMO_LOCAL" in l for l in v6_after_v6))
+                self.assertTrue(any(l.startswith("-6 rule add ") for l in ip_after_v6))
+
+                # 3. install-raw updates active sub_v6 to ipv6: false -> reload + re-apply clears IPv6 rules
+                v6_log.write_text("", encoding="utf-8")
+                ip_log.write_text("", encoding="utf-8")
+                updated_raw = td_path / "updated_v4.yaml"
+                updated_raw.write_text("ipv6: false\nproxies: []\nrules:\n  - MATCH,DIRECT\n", encoding="utf-8", newline="\n")
+                res_inst = subprocess.run(
+                    [sh, ctl, "install-raw", "sub_v6", to_posix_path(updated_raw)],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=False,
+                )
+                self.assertEqual(res_inst.returncode, 0, res_inst.stdout + res_inst.stderr)
+                self.assertTrue(json.loads(res_inst.stdout.strip())["ok"])
+                v6_after_inst = v6_log.read_text(encoding="utf-8").splitlines()
+                ip_after_inst = ip_log.read_text(encoding="utf-8").splitlines()
+                self.assertFalse(any(" -A " in l or " -I " in l for l in v6_after_inst), v6_after_inst)
+                self.assertFalse(any(l.startswith("-6 rule add ") for l in ip_after_inst), ip_after_inst)
+                self.assertTrue(any(l.startswith("-6 rule del ") for l in ip_after_inst))
+                self.assertEqual(len(reloads), 3)
+        finally:
+            if msys_pid:
+                subprocess.run([sh, "-c", f"kill -KILL {msys_pid} 2>/dev/null || :"], check=False)
+            server.shutdown()
+            server.server_close()
 
 
 class TestBuiltArtifacts(unittest.TestCase):

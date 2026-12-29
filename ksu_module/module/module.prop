@@ -1,6 +1,6 @@
 id=mihomo_tproxy_ksu
 name=Mihomo 透明代理 (TPROXY)
-version=v1.0.1
-versionCode=101
+version=v1.0.2
+versionCode=102
 author=chihayasoyo
 description=基于 Mihomo 内核的 KernelSU Root TPROXY 透明代理模块，无 tun0 虚拟网卡。配套控制中心磁贴支持点按开关、长按进入控制面板刷新订阅与切换代理分组节点。

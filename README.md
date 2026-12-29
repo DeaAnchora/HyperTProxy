@@ -1,6 +1,6 @@
 # HyperTProxy (`mihomo_tproxy_ksu`)
 
-基于 **Mihomo** 内核的 Android KernelSU 透明代理（`TPROXY`）模块与极简控制中心磁贴面板，当前版本 `v1.0.1`。
+基于 **Mihomo** 内核的 Android KernelSU 透明代理（`TPROXY`）模块与极简控制中心磁贴面板，当前版本 `v1.0.2`。
 
 通过 Linux 内核原生 Netfilter `iptables` / `ip6tables` `TPROXY` 与策略路由接管流量，**不申请 Android `VpnService`，不创建 `tun0` 虚拟网卡，不监听常见本地代理端口**，配合零常驻后台的控制中心快捷磁贴与本地管理面板，实现接近原生直连的隐匿体验与极低待机功耗。
 
@@ -14,6 +14,11 @@
   - **点按磁贴**：即时开启或关闭透明代理，并与内核实际运行状态实时同步。
   - **长按磁贴**：进入「透明代理」控制面板，支持导入/添加/刷新/删除订阅、切换 `rule` / `global` / `direct` 模式、按策略组测速与切换节点、管理分应用直连绕过名单。
   - **零常驻后台**：滑掉应用后台不影响内核继续运行，后台不保活、不轮询，待机零额外唤醒。
+- **IM 传图/发视频与弱网切网稳态增强（`v1.0.2`）**：
+  - **尊重订阅 IPv6 开关**：原订阅关闭 IPv6（`ipv6: false`）或未启用时，合并配置与 `tproxy_rules.sh` 自动跳过并清理 IPv6 TPROXY 规则与策略路由，避免 5G 双栈下把 IPv6 流量送入仅支持 IPv4 的出站节点导致大量 `network is unreachable`。
+  - **精准嗅探与保活豁免**：`sniffer` 改为 `HTTP`/`QUIC` 永不覆写目标 IP、仅对非白名单 `TLS 443/8443` 还原 SNI，完整合并保留原订阅 `skip-domain` 与微信/QQ 核心协议及上传域兜底（含 `+.qq.com.cn`、`+.ftn5k.com`），避免纯 IP 上传连接被覆写打散；同时豁免名称含 `保活`/`keepalive` 或 `hidden: true` 的隐藏保活组，不再被省电脚本误改成 `lazy: true` / `600s`。
+  - **IM QUIC 优雅回退 TCP 与回环背压**：在 `filter OUTPUT` 链新增 `MIHOMO_QUIC`，仅对微信/QQ/TIM（不含绕过名单）的 `UDP 443` 返回真 `icmp-port-unreachable` 实现毫秒级回退 TCP 443（不碰语音视频通话端口），并设置 `table 2024 window 262144 advmss 1240` 与 `tcp_notsent_lowat=65536` 消除本机回环假进度囤积。
+  - **切网 DNS 防僵死**：合并保留原订阅 `dns.proxy-server-nameserver` 与 `dns.nameserver-policy`，并在默认 `nameserver` 与国内兜底加入无状态 UDP DNS（`1.1.1.1` / `223.5.5.5` / `119.29.29.29`），杜绝 5G↔WiFi 切换时纯 DoH 长连接僵死。
 - **跨设备与无 `curl` 固件全链路兼容（`v1.0.1`）**：
   - App 调用 Root 自动启用 `su -M`（`--mount-master` 全局挂载命名空间）并辅以 `/data_mirror/data_ce/null/0/...` 兜底，解决 Android 11–17 应用数据隔离导致无法直接读取 Clash Meta 订阅库的问题。
   - 彻底移除对系统 `/system/bin/curl` 的硬依赖：在缺少 `curl` 的固件（如部分联发科平板 ROM）上，本地内核控制（启动探测、崩溃恢复、模式切换、配置热重载）自动回退至 KernelSU `busybox nc`，订阅拉取支持 `curl` → `busybox wget` → App 内 Android 原生 `HttpURLConnection`（完整系统 CA 与 TLS 1.3）三层自动兜底。
@@ -46,8 +51,8 @@
 
 ## 安装与使用
 
-1. 从 [Releases](https://github.com/DeaAnchora/HyperTProxy/releases) 下载 `mihomo_tproxy_ksu-v1.0.1.zip`（已内嵌配套 App，也可单独下载 `HyperTProxy-v1.0.1.apk`）。
-2. 在 **KernelSU 管理器 → 模块** 中刷入 `mihomo_tproxy_ksu-v1.0.1.zip` 并**重启设备**（安装脚本会自动安装配套的「透明代理」App；若未自动安装，可手动安装 `HyperTProxy-v1.0.1.apk`）。
+1. 从 [Releases](https://github.com/DeaAnchora/HyperTProxy/releases) 下载 `mihomo_tproxy_ksu-v1.0.2.zip`（已内嵌配套 App，也可单独下载 `HyperTProxy-v1.0.2.apk`）。
+2. 在 **KernelSU 管理器 → 模块** 中刷入 `mihomo_tproxy_ksu-v1.0.2.zip` 并**重启设备**（安装脚本会自动安装配套的「透明代理」App；若未自动安装，可手动安装 `HyperTProxy-v1.0.2.apk`）。
 3. 打开 **KernelSU 管理器 → 超级用户**，为 **「透明代理」（`com.chihayasoyo.tproxy`）** 授予 Root 权限。
 4. 下拉系统控制中心 → 编辑快捷开关 → 添加 **「透明代理」** 磁贴。
 5. **长按磁贴**（或从桌面打开「透明代理」）进入管理面板：
@@ -89,10 +94,10 @@
 ### 打包 KernelSU 模块与运行回归测试
 
 ```powershell
-# 生成 dist/mihomo_tproxy_ksu-v1.0.1.zip 与 dist/HyperTProxy-v1.0.1.apk
+# 生成 dist/mihomo_tproxy_ksu-v1.0.2.zip 与 dist/HyperTProxy-v1.0.2.apk
 python .\build_package.py
 
-# 运行 Shell 协议、配置合并、无 curl 回退与产物一致性回归测试（18 项）
+# 运行 Shell 协议、配置合并、无 curl 回退与产物一致性回归测试（23 项）
 python -m unittest discover -s ksu_module\tests -p "test_*.py" -v
 ```
 
